@@ -6,12 +6,61 @@
 @author: 1nchaos
 @time:2023/3/30
 @log: 封装请求次数
+@log: 2026/3/18 添加频率限制功能
 """
 
 import threading
 import time
+from urllib.parse import urlparse
 
 import requests
+
+
+class RateLimiter:
+    """频率限制器，控制每个域名的请求次数"""
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.request_counts = {}  # 存储每个域名的请求次数和重置时间
+        self.default_limit = 30  # 默认每分钟30次请求
+        self.limits = {}  # 存储每个域名的自定义限制
+
+    def set_limit(self, domain, limit):
+        """设置特定域名的请求限制"""
+        with self.lock:
+            self.limits[domain] = limit
+
+    def get_limit(self, domain):
+        """获取特定域名的请求限制"""
+        return self.limits.get(domain, self.default_limit)
+
+    def wait_if_needed(self, domain):
+        """如果需要，等待直到可以发送请求"""
+        current_time = time.time()
+        
+        with self.lock:
+            # 初始化或重置请求计数
+            if domain not in self.request_counts or current_time - self.request_counts[domain]['reset_time'] >= 60:
+                self.request_counts[domain] = {
+                    'count': 0,
+                    'reset_time': current_time
+                }
+            
+            # 获取当前域名的限制
+            limit = self.get_limit(domain)
+            
+            # 如果请求次数超过限制，等待到下一分钟
+            if self.request_counts[domain]['count'] >= limit:
+                wait_time = 60 - (current_time - self.request_counts[domain]['reset_time'])
+                if wait_time > 0:
+                    time.sleep(wait_time)
+                # 重置请求计数
+                self.request_counts[domain] = {
+                    'count': 0,
+                    'reset_time': time.time()
+                }
+            
+            # 增加请求次数
+            self.request_counts[domain]['count'] += 1
 
 
 class SunProxy(object):
@@ -45,6 +94,7 @@ class SunRequests(object):
     def __init__(self, sun_proxy: SunProxy = None) -> None:
         super().__init__()
         self.sun_proxy = sun_proxy
+        self.rate_limiter = RateLimiter()
 
     def request(self, method='get', url=None, times=3, retry_wait_time=1588, proxies=None, wait_time=None, **kwargs):
         """
@@ -60,7 +110,12 @@ class SunRequests(object):
         """
         # 1. 获取设置代理
         proxies = self.__get_proxies(proxies)
-        # 2. 请求数据结果
+        
+        # 2. 解析域名并检查频率限制
+        domain = urlparse(url).netloc
+        self.rate_limiter.wait_if_needed(domain)
+        
+        # 3. 请求数据结果
         res = None
         for i in range(times):
             if wait_time:
@@ -72,6 +127,14 @@ class SunRequests(object):
             if i == times - 1:
                 return res
         return res
+    
+    def set_rate_limit(self, domain, limit):
+        """
+        设置特定域名的请求频率限制（每分钟请求次数）
+        :param domain: 域名
+        :param limit: 请求限制次数
+        """
+        self.rate_limiter.set_limit(domain, limit)
 
     def __get_proxies(self, proxies):
         """
